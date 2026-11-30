@@ -82,9 +82,19 @@ versions do not read it.
    assembly version is the version listed.
 4. **Short texts.** `title` at most 60 characters, `summary` at most 400, in English. Translations
    go in `locales/` (below), in the same pull request.
+5. **No prebuilt programs.** Everything the plugin runs is built from its own source in the
+   release's build. The DLL embeds no other program or library: no `.exe` or `.dll` as a
+   resource, packed or not, and nothing loaded from bytes or a file at run time
+   (`Assembly.Load`). A library goes in as source, compiled into the plugin. The plugin downloads
+   no program to run or load. It may start a program the player installed, such as the game or
+   the program it is a plugin for. Work that must run in a process of its own uses
+   `host["run_command"]` (Quick Deploy 0.27.0 and later, [docs/plugin-authors.md](docs/plugin-authors.md#a-process-of-its-own)),
+   which runs the plugin's own code in the manager's own program. The manager loads a plugin into
+   its own process, so security software sees what a plugin does as the manager's doing; a
+   program inside a plugin is code no one can read from the source.
 
-Requirement 2's build by GitHub Actions applies from 2026-11-29: versions listed before then stay
-listed, and every version added after it must meet it.
+Requirement 2's build by GitHub Actions applies from 2026-11-29, and Requirement 5 from
+2026-11-30: versions listed before then stay listed, and every version added after must meet them.
 
 ### Listing a plugin or a new version
 
@@ -95,9 +105,12 @@ listed, and every version added after it must meet it.
    file as GitHub serves it.
 3. The pull request's check (`tools/check_community.py`) reads your repository and release:
    licence, tag, SHA-256, that the file is a .NET assembly with a public `Plugin`, its version,
-   the file's build provenance attestation (`gh attestation verify`), and that the source of the
-   tag can be downloaded. A version already listed cannot change.
-4. The maintainer merges the pull request once the check passes. From then on, every copy of the
+   the file's build provenance attestation (`gh attestation verify`), that it holds no other
+   program or library and loads none at run time, and that the source of the tag can be
+   downloaded. It also points out what the source should be read for: programs it starts and
+   native code it calls. A version already listed cannot change.
+4. The maintainer reads the source changes since the version listed before (the check links
+   them), and merges the pull request once the check passes. From then on, every copy of the
    manager offers the version, and players who added an earlier one are offered the update.
 
 The mirror keeps the source archive of each listed version beside its file, so the code of
@@ -216,8 +229,16 @@ the complete example in [example/](example).
    `Api = 2`（[docs/plugin-authors.zh-CN.md](docs/plugin-authors.zh-CN.md)）。程序集版本即登记的版本。
 4. **简短的文字**：`title` 不超过 60 个字符，`summary` 不超过 400 个字符，使用英文。译文放在
    `locales/`（见下文），在同一个拉取请求中提交。
+5. **不含预编译程序**：插件运行的一切代码，都在该 release 的构建中从插件自己的源码编译。DLL 中不嵌入
+   其他程序或库：不以资源形式包含 `.exe` 或 `.dll`（无论是否压缩），运行时也不从字节或文件加载程序集
+   （`Assembly.Load`）。第三方库以源码形式加入，编译进插件。插件不下载程序来运行或加载。可以启动玩家
+   已安装的程序，例如游戏或插件所服务的程序。必须在独立进程中运行的工作，使用 `host["run_command"]`
+   （Quick Deploy 0.27.0 起，见 [docs/plugin-authors.zh-CN.md](docs/plugin-authors.zh-CN.md#独立进程)），
+   它用管理器自己的程序运行插件自己的代码。管理器把插件加载进自己的进程，安全软件会把插件的行为算在
+   管理器头上；插件里的预编译程序，也无法从源码中读到。
 
-第 2 条中由 GitHub Actions 构建的要求自 2026-11-29 起执行：此前已登记的版本保留，此后加入的每个版本都须满足。
+第 2 条中由 GitHub Actions 构建的要求自 2026-11-29 起执行，第 5 条自 2026-11-30 起执行：此前已登记的版本保留，
+此后加入的每个版本都须满足。
 
 ### 登记插件或新版本
 
@@ -226,8 +247,9 @@ the complete example in [example/](example).
    `{version, tag, sha256}`。`sha256` 是 GitHub 提供的附件文件的 SHA-256。
 3. 拉取请求的检查（`tools/check_community.py`）会读取你的仓库和 release：许可证、tag、SHA-256、
    文件是否为包含公开 `Plugin` 的 .NET 程序集、程序集版本、文件的构建来源证明
-   （`gh attestation verify`），以及该 tag 的源码能否下载。已登记的版本不能修改。
-4. 检查通过后由维护者合并。此后每个管理器都会提供这个版本，已添加旧版本的玩家会收到更新提示。
+   （`gh attestation verify`）、文件中是否含有其他程序或库、运行时是否加载程序集，以及该 tag 的源码
+   能否下载。检查还会指出需要阅读源码确认的地方：插件启动的程序和调用的原生代码。已登记的版本不能修改。
+4. 维护者阅读自上一个登记版本以来的源码改动（检查结果中附有链接），检查通过后合并。此后每个管理器都会提供这个版本，已添加旧版本的玩家会收到更新提示。
 
 镜像会在每个登记版本的文件旁保存该版本的源码压缩包，因此即使仓库被删除，列表提供过的所有代码仍可查阅。
 插件可随时从列表中移除：由作者提交拉取请求，或由维护者移除。

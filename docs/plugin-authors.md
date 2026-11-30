@@ -41,7 +41,7 @@ anything of the plugin runs, so `Api` must be a `const`.
 | `app.ico` | Not a member: the plugin's own icon, an embedded resource named `app.ico` (or a WPF `Resource` of that name). The manager draws it on the title-bar button that an official plugin gets when the official list gives it one (`"button": true`); no other plugin has a title-bar button. From Quick Deploy 0.25.0 it is also drawn on the plugin's tab, for every plugin. |
 | `byte[] Icon(Dictionary<string, object> host)` | Optional: an icon read at run time, the bytes of an `.ico`, or `null`. When it gives one, the title-bar button and the tab draw it instead of `app.ico`; `null` keeps `app.ico`. For an icon the plugin may not ship, such as another program's, read from that program on the player's computer. Called whenever the title bar is drawn, so keep what it reads. Read by Quick Deploy later than 0.19.0; earlier versions draw `app.ico`. |
 | `static readonly string[][] Commands` | Commands added to the command line, as rows of `[name, help]`. A name the manager has itself is left out. |
-| `int Run(string command, string[] args, TextWriter output, Dictionary<string, object> host)` | Runs one of `Commands`: `0` done, `1` refused, `2` a wrong command line. An exception is reported as a refusal. |
+| `int Run(string command, string[] args, TextWriter output, Dictionary<string, object> host)` | Runs one of `Commands`, or a command started with `host["run_command"]`: `0` done, `1` refused, `2` a wrong command line. An exception is reported as a refusal. |
 | `bool Start(Dictionary<string, object> host)` | Runs once in the background when the window starts (a renewal, a cache). Return `true` when the manager should read its state again. |
 | `Dictionary<string, object> ModSource(string modFolder, Dictionary<string, object> host)` | For a protected mod (its `hd2_license.json` has `payload.deploy` `"game"`), where the manager deploys its files from: `{folder, mode}` when they are ready, `folder` laid out as the mod's own folder; `{folder: "", mode, why}` when they are not (`why` in `host["lang"]`, shown on the mod's row; the mod is left out of the deploy); `null` for a mod that is not the plugin's. Called once per mod whenever the manager reads its state, so it must be cheap. From Quick Deploy 0.23.0. |
 | `bool PrepareDeploy(Dictionary<string, object> host)` | Makes the protected mods' files ready, before a deploy and before the manager starts the game (on a background thread; it may take a while). `host["for_session"]` `true`: also the mods whose `payload.mode` is `"session"`. Return `false` when one could not be made ready. From Quick Deploy 0.23.0. |
@@ -63,6 +63,7 @@ Every call gets the same dictionary.
 | `mods` | `Func<List<Dictionary<string, object>>>` | The enabled mods in load order, each `{name, archives}`: the patch archives it deploys. The last mod to load wins a resource two mods ship. |
 | `library` | `Func<List<Dictionary<string, object>>>` | Every mod in the library, each `{name, path, enabled, settings}`; `settings` are the HD2 Mod Setting GUI lists its Lua writes. It may read archives: call it off the UI thread. |
 | `stage` | `string` | A folder on the game's drive (`<game>\hd2qd_stage`) where `ModSource` folders may live, so the manager deploys them by hard link; `null` when no game folder is set (from 0.23.0). |
+| `run_command` | `Func<string, string, string[], string, Process>` | Runs one of the plugin's commands in a process of its own: the plugin's file name, the command, its arguments and its standard input. Returns the started `Process`. From Quick Deploy 0.27.0; absent before. See [A process of its own](#a-process-of-its-own). |
 | `for_session` | `bool` | Only in `PrepareDeploy`: see above. |
 
 In the window only:
@@ -133,6 +134,36 @@ public const string OverlayKey = "page down";   // "" : none until the player ch
 | Do not | Register the key yourself, or hook the keyboard: the manager would hold it twice, and anti-cheat software may refuse a hook. |
 | Key names | Letters and digits (`"a"`, `"5"`), `"f1"` to `"f24"`, `"numpad 0"` to `"numpad 9"`, `"page up"`, `"page down"`, `"home"`, `"end"`, `"insert"`, `"delete"`, the arrows (`"up"` …), `"backtick"`, `"minus"`, `"equal"` and the other punctuation by name; modifiers `ctrl+`, `alt+`, `shift+`. No mouse buttons. |
 
+## A process of its own
+
+Some work must not run in the manager's process. A scan that initialises Steamworks as
+Helldivers 2 is one example: Steam's Stop ends the process that did, and that must not be the
+manager. From Quick Deploy 0.27.0, `host["run_command"]` runs one of the plugin's own commands in
+a new process. A plugin never carries a program of its own for this; see Requirements 5 in
+[Community plugins](../README.md#community-plugins).
+
+```csharp
+var run = (Func<string, string, string[], string, Process>)host["run_command"];
+using (var p = run("HD2QD.LobbyBrowser.dll", "scan", new string[0], requestJson))
+{
+    string line;
+    while ((line = p.StandardOutput.ReadLine()) != null) Handle(line);   // as it runs
+    p.WaitForExit();
+    int code = p.ExitCode;                                              // what Run returned
+}
+```
+
+| What | How it works |
+|---|---|
+| The process | The manager's own program, started again without a window: `HD2 Mod Quick Deploy.exe` from the window, `hd2qd.exe` from the command line. It loads the plugin, calls its `Run(command, args, output, host)` and ends. It is a 64-bit process, with the same settings folder (`host["home"]`) and language (`host["lang"]`) as the one that started it. The window keeps running. |
+| Which plugin | A plugin added to the manager, by its file name (`HD2QD.<name>.dll`). Never a path: the manager refuses one. |
+| Input | The fourth argument is written to the process's standard input as UTF-8, and the input is then closed. `Run` reads it with `Console.In` (to the end). `null` closes it at once. |
+| Output | `output` and `Console.Out` are the process's standard output; an exception's message goes to its standard error. Both are UTF-8, and the `Process` reads them as UTF-8. Read the output while the process runs: one that fills the pipe and is not read waits. |
+| Exit code | What `Run` returned; `1` when it threw; `2` when the plugin or its `Run` cannot be found. |
+| The command | Any name the plugin's `Run` knows. A command only for `run_command` stays out of `Commands`, so it is not offered on the command line. |
+| Ending it | Dispose of the `Process` when done. To stop it early, `Kill()` it. |
+| Before 0.27.0 | `host` has no `run_command`: say that the plugin needs Quick Deploy 0.27.0 or later. |
+
 ## Languages
 
 The manager names a language by its tag ([BCP 47](https://www.rfc-editor.org/info/bcp47)): `en`,
@@ -154,6 +185,10 @@ embedded resources and reads them with `Words` ([`example/Words.cs`](../example/
 - Write the text a player reads in a formal register. English is required; each other language is a file of its own.
 - Never block the window: read files and the network off the UI thread.
 - A plugin runs with the manager's permissions. Read and write only what the plugin needs.
+- A plugin carries no program or library that is not built from its own source: no embedded
+  `.exe` or `.dll`, packed or not, and none downloaded at run time to be run or loaded. It may
+  start a program the player installed, such as the game or the program it is a plugin for. For
+  work in a process of its own, use `host["run_command"]`.
 - To have players find your plugin in the manager's plugin store, list it in the community list
   ([`community.json`](../community.json)): see
   [Community plugins](../README.md#community-plugins) for the requirements (public source on

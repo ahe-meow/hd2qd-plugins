@@ -4,6 +4,7 @@ hand from the repository's folder:
 
     pip install dnfile==0.18.0
     python tools/check_community.py [--base old-community.json] [--root folder]
+    python tools/check_community.py --scan HD2QD.<name>.dll ...   (only Requirement 5, on local files)
 
 With --base (the list on main), versions already listed must keep their tag and SHA-256, and what
 the pull request adds is summarised for the maintainer ($GITHUB_STEP_SUMMARY in Actions). Reads
@@ -14,20 +15,30 @@ licence is one of LICENCES, each listed version is a release of that repository 
 the listed SHA-256 and is a .NET assembly with a public type Plugin whose assembly version is the
 listed version, the file was built by GitHub Actions from the commit of that version's tag (a
 build provenance attestation, verified with `gh attestation verify`, so gh must be installed),
-and the source of each version can be downloaded. It does not review the code: community plugins
-are listed as not reviewed.
+and the source of each version can be downloaded. It also looks inside the file for prebuilt
+code (Requirement 5): a program or library embedded in it, plain or packed in gzip, zlib, deflate,
+zip, xz, lzma or bzip2, an archive it cannot open (7z, RAR, an encrypted zip), and calls that load
+an assembly at run time. It does not review the code: community plugins are listed as not
+reviewed, and what it cannot see (encrypted data, a download at run time) is the maintainer's to
+read in the source.
 """
 import argparse
+import bz2
 import hashlib
+import io
 import json
+import lzma
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
+import zipfile
+import zlib
 
 # The licences a community plugin may have (SPDX ids as GitHub reports them). Permissive ones, the
 # weak copylefts and the GPL; never AGPL or a licence not named here (the user, 2026-11-28: "OSI
@@ -49,6 +60,12 @@ REQUIRED = ("file", "title", "summary", "author", "repository", "license", "api"
 # list offers is the one the tag's source makes, not a file built elsewhere (the user, 2026-11-29). The versions
 # listed before the rule are named here; this set only gets shorter.
 BEFORE_PROVENANCE = {("hd2qd.bilimusic.dll", "1.3.11")}
+
+# No version carries a prebuilt program or library, or loads one at run time (Requirement 5): the
+# manager loads a plugin into its own process, so security software takes what it does for the
+# manager's doing (the user, 2026-11-30). The versions listed before the rule are named here; this
+# set only gets shorter.
+BEFORE_NO_PROGRAMS = {("hd2qd.bilimusic.dll", "1.3.11"), ("hd2qd.lobbybrowser.dll", "1.10.2")}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -87,6 +104,174 @@ def inspect(data):
             if str(t.TypeName) == "Plugin" and getattr(t.Flags, "tdPublic", False):
                 plugin = True
         return version, plugin
+    finally:
+        pe.close()
+
+
+# Requirement 5: everything a plugin runs is compiled from its repository's source by its release
+# workflow. A program or library carried inside the DLL (or loaded at run time) is code no one
+# can read, and it runs in the manager's own process, so an antivirus that flags it flags Quick
+# Deploy (the user, 2026-11-30, on HD2 Music 2.3.5, which wrote out an embedded ffmpeg.exe).
+UNPACK_MAX = 256 * 1024 * 1024       # what one packed stream may unpack to, here
+DEPTH_MAX = 3                        # packed inside packed inside packed
+CLOSED = ((b"7z\xbc\xaf\x27\x1c", "a 7z archive"), (b"Rar!\x1a\x07", "a RAR archive"))
+# member -> what it does; matched on the referenced type's full name
+LOADS = {
+    ("System.Reflection.Assembly", "Load"): "byte[]",        # only the overloads that take bytes
+    ("System.Reflection.Assembly", "LoadFrom"): None,
+    ("System.Reflection.Assembly", "LoadFile"): None,
+    ("System.Reflection.Assembly", "UnsafeLoadFrom"): None,
+    ("System.AppDomain", "Load"): "byte[]",
+    ("System.Runtime.Loader.AssemblyLoadContext", "LoadFromStream"): None,
+    ("System.Runtime.Loader.AssemblyLoadContext", "LoadFromAssemblyPath"): None,
+}
+STARTS = {("System.Diagnostics.Process", "Start"), ("System.Diagnostics.ProcessStartInfo", ".ctor")}
+
+
+def is_pe(data, at):
+    """A Windows program or library (an MZ header whose e_lfanew points at "PE\\0\\0") at data[at:]."""
+    if data[at:at + 2] != b"MZ" or len(data) < at + 0x40:
+        return False
+    lfanew = struct.unpack_from("<I", data, at + 0x3C)[0]
+    return 0x40 <= lfanew < 0x1000 and data[at + lfanew:at + lfanew + 4] == b"PE\0\0"
+
+
+def _unpack(kind, data):
+    """What a packed stream holds (at most UNPACK_MAX), or None when it is not one."""
+    try:
+        if kind == "zip":
+            out = []
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                for i in z.infolist():
+                    if i.flag_bits & 1:
+                        return "encrypted"
+                    with z.open(i) as f:
+                        out.append(f.read(UNPACK_MAX))
+            return out
+        if kind in ("gzip", "zlib", "deflate"):
+            d = zlib.decompressobj({"gzip": 16 + zlib.MAX_WBITS, "zlib": zlib.MAX_WBITS, "deflate": -zlib.MAX_WBITS}[kind])
+        elif kind in ("xz", "lzma"):
+            d = lzma.LZMADecompressor(lzma.FORMAT_XZ if kind == "xz" else lzma.FORMAT_ALONE)
+        elif kind == "bzip2":
+            d = bz2.BZ2Decompressor()
+        out = d.decompress(data, UNPACK_MAX)
+        return [out] if len(out) >= 0x40 else None
+    except (zlib.error, lzma.LZMAError, OSError, EOFError, ValueError, zipfile.BadZipFile, NotImplementedError):
+        return None
+
+
+def _magic(data):
+    """(offset, kind) of each stream whose signature appears anywhere in data."""
+    for sig, kind in ((b"\x1f\x8b\x08", "gzip"), (b"PK\x03\x04", "zip"), (b"\xfd7zXZ\x00", "xz"),
+                      (b"BZh", "bzip2")):
+        at = data.find(sig)
+        while at >= 0:
+            if kind != "bzip2" or data[at + 4:at + 10] == b"\x31\x41\x59\x26\x53\x59":
+                yield at, kind
+            at = data.find(sig, at + 1)
+
+
+def find_code(data, starts, depth=0, path="the file", place=None):
+    """Where prebuilt code is in data: a program or library, plain or packed, or an archive that
+    cannot be opened. starts are offsets where a stream without a signature (zlib, raw deflate,
+    lzma) may begin: the resources' and initialised fields' first bytes. place names an offset of
+    the file itself (its resource, for the author to find)."""
+    found = []
+    where = place or (lambda at: "%s at offset %d" % (path, at))
+    at = data.find(b"MZ", 1 if depth == 0 else 0)      # the file itself starts with one
+    while at >= 0:
+        if is_pe(data, at):
+            found.append("%s is or holds a program or library" % where(at) if place else
+                         "%s holds a program or library at offset %d" % (path, at))
+            if len(found) >= 5:
+                break
+        at = data.find(b"MZ", at + 1)
+    for sig, what in CLOSED:
+        at = data.find(sig)
+        if at >= 0:
+            found.append("%s holds %s, which this check cannot open" % (where(at), what))
+    if depth >= DEPTH_MAX:
+        return found
+    tries = list(_magic(data))
+    for s in starts:
+        if data[s:s + 1] == b"\x78" and (data[s] * 256 + data[s + 1]) % 31 == 0:
+            tries.append((s, "zlib"))
+        tries += [(s, "lzma"), (s, "deflate")]
+    for at, kind in tries:
+        got = _unpack(kind, data[at:])
+        if got == "encrypted":
+            found.append("%s holds an encrypted zip, which this check cannot open" % where(at))
+        elif got:
+            for i, part in enumerate(got):
+                found += find_code(part, [0], depth + 1, "%s, unpacked as %s%s," % (where(at), kind, " (member %d)" % i if kind == "zip" else ""))
+    return found
+
+
+def _type_name(ref):
+    """Namespace.Name of the TypeRef or TypeDef a MemberRef's parent points at, else ""."""
+    row = getattr(ref, "row", None)
+    if row is None or not hasattr(row, "TypeName"):
+        return ""
+    ns = str(getattr(row, "TypeNamespace", "") or "")
+    return (ns + "." if ns else "") + str(row.TypeName)
+
+
+def _takes_bytes(sig):
+    """Whether a method signature's parameters include byte[] (SZARRAY U1)."""
+    b = bytes(sig)
+    i = 1                                   # calling convention
+    if b and b[0] & 0x10:                   # generic: count of type parameters
+        i += 1
+    i += 1 if i < len(b) and b[i] < 0x80 else 2   # parameter count (compressed)
+    return b"\x1d\x05" in b[i:]
+
+
+def scan(data):
+    """(failures, notes) about the code a plugin carries or loads, Requirement 5."""
+    import dnfile
+    pe = dnfile.dnPE(data=data)
+    try:
+        starts, spans = [], []
+        t = pe.net.mdtables
+        try:
+            # each embedded resource is a 4-byte length, then its bytes, from the CLR header's Resources
+            base = pe.get_offset_from_rva(pe.net.struct.ResourcesRva)
+            for row in (t.ManifestResource.rows if t.ManifestResource else []):
+                if row.Implementation is None or getattr(row.Implementation, "row", None) is None:
+                    at = base + row.Offset + 4
+                    size = struct.unpack_from("<I", data, at - 4)[0]
+                    starts.append(at)
+                    spans.append((at, at + size, str(row.Name)))
+        except Exception:
+            pass
+
+        def place(at):
+            for a, b, name in spans:
+                if a <= at < b:
+                    return "the resource %s" % name if at == a else "the resource %s, at offset %d in it," % (name, at - a)
+            return "the file, at offset %d," % at
+        for row in (t.FieldRva.rows if t.FieldRva else []):
+            try:
+                starts.append(pe.get_offset_from_rva(row.Rva))
+            except Exception:
+                pass
+        fails = find_code(data, sorted(set(starts)), place=place)
+        notes, loads, runs = [], set(), False
+        for m in (t.MemberRef.rows if t.MemberRef else []):
+            key = (_type_name(m.Class), str(m.Name))
+            if key in LOADS and (LOADS[key] is None or _takes_bytes(m.Signature.value)):
+                loads.add("%s.%s" % key)
+            if key in STARTS:
+                runs = True
+        if loads:
+            fails.append("it loads assemblies at run time (%s)" % ", ".join(sorted(loads)))
+        if runs:
+            notes.append("it starts programs (Process.Start): read which, in the source")
+        native = sorted({str(m.ImportScope.row.Name) for m in (t.ImplMap.rows if t.ImplMap else [])
+                         if getattr(m.ImportScope, "row", None) is not None})
+        if native:
+            notes.append("it calls native code in %s: read what, in the source" % ", ".join(native))
+        return fails, notes
     finally:
         pe.close()
 
@@ -201,6 +386,13 @@ def check_version(c, p, v, w):
         c.fail(w, "%s has no public type named Plugin" % asset)
     if version != v["version"]:
         c.fail(w, "the assembly's version is %s, the list says %s" % (version, v["version"]))
+    fails, notes = scan(data)
+    if (p["file"].lower(), v["version"]) in BEFORE_NO_PROGRAMS:
+        fails = []
+    for x in fails:
+        c.fail(w, "%s: %s (README, Requirements 5)" % (asset, x))
+    for x in notes:
+        c.note(w, x)
     if (p["file"].lower(), v["version"]) not in BEFORE_PROVENANCE:
         why = provenance(p["repository"], v["tag"], data)
         if why:
@@ -290,7 +482,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", help="community.json as it is on main")
     ap.add_argument("--root", help="the repository's folder (default: this script's parent)")
+    ap.add_argument("--scan", nargs="+", metavar="DLL", help="only look inside these files for prebuilt code (Requirement 5)")
     a = ap.parse_args()
+    if a.scan:
+        bad = 0
+        for f in a.scan:
+            fails, notes = scan(open(f, "rb").read())
+            print("%s: %s" % (os.path.basename(f), "FAIL" if fails else "ok"))
+            for x in fails:
+                print("  fail: " + x)
+            for x in notes:
+                print("  look: " + x)
+            bad += bool(fails)
+        return 1 if bad else 0
     global ROOT
     ROOT = a.root or ROOT
     c = Check()

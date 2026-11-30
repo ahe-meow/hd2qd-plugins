@@ -39,7 +39,7 @@
 | `app.ico` | 不是类成员：插件自己的图标，即名为 `app.ico` 的嵌入资源（或同名的 WPF `Resource`）。官方列表为某个官方插件设置按钮（`"button": true`）时，管理器用它绘制标题栏按钮；其他插件没有标题栏按钮。Quick Deploy 0.25.0 起，所有插件的标签上也显示此图标。 |
 | `byte[] Icon(Dictionary<string, object> host)` | 可选：运行时读取的图标，即一个 `.ico` 的字节，或 `null`。返回图标时，标题栏按钮和标签用它代替 `app.ico`；返回 `null` 时仍用 `app.ico`。用于插件不能随附的图标，例如另一个程序的图标，从玩家电脑上的该程序读取。每次绘制标题栏都会调用，读取结果应自行缓存。0.19.0 之后的 Quick Deploy 才会读取；更早的版本使用 `app.ico`。 |
 | `static readonly string[][] Commands` | 添加到命令行的命令，每行为 `[名称, 说明]`。与管理器自身命令重名的会被忽略。 |
-| `int Run(string command, string[] args, TextWriter output, Dictionary<string, object> host)` | 运行 `Commands` 中的命令：`0` 完成，`1` 拒绝，`2` 命令行有误。抛出的异常按拒绝处理。 |
+| `int Run(string command, string[] args, TextWriter output, Dictionary<string, object> host)` | 运行 `Commands` 中的命令，或通过 `host["run_command"]` 启动的命令：`0` 完成，`1` 拒绝，`2` 命令行有误。抛出的异常按拒绝处理。 |
 | `bool Start(Dictionary<string, object> host)` | 窗口启动时在后台运行一次（续期、缓存等）。需要管理器重新读取状态时返回 `true`。 |
 | `Dictionary<string, object> ModSource(string modFolder, Dictionary<string, object> host)` | 受保护的 MOD（其 `hd2_license.json` 中 `payload.deploy` 为 `"game"`）的文件从哪里部署：文件已就绪时返回 `{folder, mode}`，`folder` 的目录结构与该 MOD 自身的相同；未就绪时返回 `{folder: "", mode, why}`（`why` 使用 `host["lang"]` 的语言，显示在 MOD 行上；该 MOD 不参与部署）；不是本插件的 MOD 返回 `null`。管理器每次读取状态时对每个 MOD 调用一次，须保持开销很小。Quick Deploy 0.23.0 起。 |
 | `bool PrepareDeploy(Dictionary<string, object> host)` | 在部署前、以及管理器启动游戏前，准备好受保护 MOD 的文件（在后台线程调用，可以较慢）。`host["for_session"]` 为 `true` 时，`payload.mode` 为 `"session"` 的 MOD 也要准备。有 MOD 未能准备好时返回 `false`。Quick Deploy 0.23.0 起。 |
@@ -61,6 +61,7 @@
 | `mods` | `Func<List<Dictionary<string, object>>>` | 按加载顺序排列的已启用 MOD，每项为 `{name, archives}`：该 MOD 部署的 patch 文件。两个 MOD 带有同一资源时，后加载者生效。 |
 | `library` | `Func<List<Dictionary<string, object>>>` | 库中所有 MOD，每项为 `{name, path, enabled, settings}`；`settings` 为其 Lua 写给 HD2 Mod Setting GUI 的设置列表名。可能需要读取 patch 文件，请在后台线程调用。 |
 | `stage` | `string` | 游戏所在盘上的一个文件夹（`<游戏目录>\hd2qd_stage`），`ModSource` 返回的文件夹可放在其中，管理器便能以硬链接部署；未设置游戏目录时为 `null`（0.23.0 起）。 |
+| `run_command` | `Func<string, string, string[], string, Process>` | 在独立进程中运行插件自己的一个命令：参数依次为插件文件名、命令、命令参数、标准输入。返回已启动的 `Process`。Quick Deploy 0.27.0 起；更早的版本没有此键。见[独立进程](#独立进程)。 |
 | `for_session` | `bool` | 仅 `PrepareDeploy` 中提供：见上文。 |
 
 仅窗口中提供：
@@ -130,6 +131,34 @@ public const string OverlayKey = "page down";   // "" ：玩家设置之前没�
 | 不要 | 自行注册按键或安装键盘钩子：同一按键会被注册两次，反作弊软件也可能拦截钩子。 |
 | 按键名称 | 字母和数字（`"a"`、`"5"`）、`"f1"` 至 `"f24"`、`"numpad 0"` 至 `"numpad 9"`、`"page up"`、`"page down"`、`"home"`、`"end"`、`"insert"`、`"delete"`、方向键（`"up"` 等）、`"backtick"`、`"minus"`、`"equal"` 及其他标点的英文名称；修饰键 `ctrl+`、`alt+`、`shift+`。不支持鼠标按键。 |
 
+## 独立进程
+
+有些工作不能在管理器的进程里运行。例如以 Helldivers 2 的身份初始化 Steamworks 的扫描：Steam 的“停止”
+会结束做了这件事的进程，而这个进程不能是管理器。自 Quick Deploy 0.27.0 起，`host["run_command"]`
+在一个新进程中运行插件自己的命令。插件不得为此自带程序，见[社区插件](../README.md#社区插件)的条件 5。
+
+```csharp
+var run = (Func<string, string, string[], string, Process>)host["run_command"];
+using (var p = run("HD2QD.LobbyBrowser.dll", "scan", new string[0], requestJson))
+{
+    string line;
+    while ((line = p.StandardOutput.ReadLine()) != null) Handle(line);   // 边运行边读
+    p.WaitForExit();
+    int code = p.ExitCode;                                              // 即 Run 的返回值
+}
+```
+
+| 项目 | 说明 |
+|---|---|
+| 进程 | 管理器自己的程序，以无窗口方式再启动一次：在窗口中是 `HD2 Mod Quick Deploy.exe`，在命令行中是 `hd2qd.exe`。它加载插件，调用其 `Run(command, args, output, host)`，然后结束。它是 64 位进程，设置文件夹（`host["home"]`）和语言（`host["lang"]`）与启动它的进程相同。窗口照常运行。 |
+| 哪个插件 | 已添加到管理器的插件，按文件名（`HD2QD.<名称>.dll`）指定。不接受路径：管理器会拒绝。 |
+| 输入 | 第四个参数以 UTF-8 写入进程的标准输入，随后关闭输入。`Run` 用 `Console.In` 读取（读到结尾）。为 `null` 时立即关闭。 |
+| 输出 | `output` 和 `Console.Out` 都是进程的标准输出；异常信息写入标准错误。两者都是 UTF-8，返回的 `Process` 也按 UTF-8 读取。请在进程运行期间读取输出：管道写满而无人读取时，进程会等待。 |
+| 退出码 | `Run` 的返回值；抛出异常时为 `1`；找不到插件或其 `Run` 时为 `2`。 |
+| 命令 | 插件 `Run` 能识别的任意名称。只供 `run_command` 使用的命令不要列入 `Commands`，这样它不会出现在命令行中。 |
+| 结束 | 用完后释放 `Process`。需要提前停止时调用 `Kill()`。 |
+| 0.27.0 之前 | `host` 中没有 `run_command`：请说明插件需要 Quick Deploy 0.27.0 或更高版本。 |
+
 ## 语言
 
 管理器以语言标记（[BCP 47](https://www.rfc-editor.org/info/bcp47)）表示语言，例如 `en`、`zh-CN`、`de`、
@@ -150,6 +179,9 @@ public const string OverlayKey = "page down";   // "" ：玩家设置之前没�
 - 玩家看到的文字使用书面语。必须提供英文；其他每种语言各为一个文件。
 - 不得阻塞窗口：读取文件和访问网络请在后台线程进行。
 - 插件以管理器的权限运行。只读写插件需要的内容。
+- 插件不得携带不是从自身源码构建的程序或库：不嵌入 `.exe` 或 `.dll`（无论是否压缩），也不在运行时
+  下载程序来运行或加载。可以启动玩家已安装的程序，例如游戏或插件所服务的程序。需要独立进程时，
+  请使用 `host["run_command"]`。
 - 希望玩家在管理器的插件商店中找到你的插件，请将它登记到社区列表（[`community.json`](../community.json)）：
   条件（GitHub 上公开源码、许可证符合要求、每个版本都是由 GitHub Actions 构建并附带构建来源证明的
   release，参见 [`example/release.yml`](../example/release.yml)）和登记方法见
