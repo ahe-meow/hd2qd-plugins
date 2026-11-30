@@ -193,6 +193,11 @@
           "version": "1.15.1",
           "tag": "plugin-v1.15.1",
           "sha256": "53ce6a5fbbc0a825313adc6d1f2722f62c636f96d7bf346143b3e8b185f61033"
+        },
+        {
+          "version": "1.16.0",
+          "tag": "plugin-v1.16.0",
+          "sha256": "3413521742dacae5ae7ba23b2e99eec39a0dacb48c83c8b1a56fbdc668aed8cf"
         }
       ]
     },
