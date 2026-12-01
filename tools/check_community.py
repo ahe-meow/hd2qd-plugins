@@ -63,9 +63,15 @@ BEFORE_PROVENANCE = {("hd2qd.bilimusic.dll", "1.3.11")}
 
 # No version carries a prebuilt program or library, or loads one at run time (Requirement 5): the
 # manager loads a plugin into its own process, so security software takes what it does for the
-# manager's doing (the user, 2026-11-30). The versions listed before the rule are named here; this
-# set only gets shorter.
-BEFORE_NO_PROGRAMS = {("hd2qd.bilimusic.dll", "1.3.11"), ("hd2qd.lobbybrowser.dll", "1.10.2")}
+# manager's doing (the user, 2026-11-30). The versions listed before the rule are named here, and
+# the versions whose pull request was last updated before the rule was published (HD2 Music 2.3.8,
+# pull request 3: it embeds NuGet's QRCoder 1.4.3 unchanged; the user, 2026-12-01). This set only
+# gets shorter.
+BEFORE_NO_PROGRAMS = {
+    ("hd2qd.bilimusic.dll", "1.3.11"),
+    ("hd2qd.lobbybrowser.dll", "1.10.2"),
+    ("hd2qd.hd2music.dll", "2.3.8"),
+}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
